@@ -1,6 +1,15 @@
+# Этап 1: собираем свежий awg-wireproxy (WireGuard + AmneziaWG 1.0–3.1)
+FROM golang:bookworm AS awg-builder
+ENV CGO_ENABLED=0 \
+    GOTOOLCHAIN=auto
+
+RUN git clone --depth 1 https://github.com/bropines/awg-wireproxy.git /src \
+    && cd /src \
+    && go build -trimpath -ldflags="-s -w" -o /usr/local/bin/wireproxy ./cmd/wireproxy
+
+# Этап 2: минимальный финальный образ Python + wireproxy (~60-70 MB RAM)
 FROM python:3.12-slim
 
-# MALLOC_ARENA_MAX=2 снижает потребление RAM в Linux-контейнере на 15-30% (экономит $1 на Railway!)
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -8,6 +17,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+COPY --from=awg-builder /usr/local/bin/wireproxy /usr/local/bin/wireproxy
 COPY requirements-railway.txt ./
 RUN pip install --no-cache-dir -r requirements-railway.txt
 
