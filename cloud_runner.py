@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """
-Универсальный облачный раннер для Railway (Free/Hobby), Render и GitHub Actions.
-Поддерживает встроенный userspace-туннель WireGuard / AmneziaWG (1.0-3.1) через awg-wireproxy:
-просто задайте переменную окружения AWG_CONF (или AWG_CONF_B64), и трафик Авито пойдёт
-через локальный socks5h://127.0.0.1:25344 без root и /dev/net/tun!
+Универсальный облачный раннер v2 (Multi-AWG + SOCKS5/HTTP чередование + мгновенный Failover).
+Работает с avito_node_v4_ultimate.py без дополнительных правок ядра.
+
+Как задавать несколько AWG-конфигов в Railway Variables:
+  Вариант А (удобнее всего): отдельные переменные AWG_CONF_1, AWG_CONF_2, AWG_CONF_3...
+                             (или AWG_CONF_B64_1, AWG_CONF_B64_2...)
+  Вариант Б: вставить несколько [Interface] подряд в одну AWG_CONF (можно разделить строкой ---).
+
+Внешние SOCKS5/HTTP прокси задаются как обычно в переменной PROXIES (через перенос строки или запятую).
 """
 
 from __future__ import annotations
@@ -13,6 +18,7 @@ import asyncio
 import base64
 import ctypes
 import gc
+import hashlib
 import json
 import logging
 import os
@@ -21,7 +27,9 @@ import shutil
 import signal
 import sys
 import time
-from typing import List, Optional, Tuple
+import urllib.parse
+from dataclasses import dataclass, replace
+from typing import Dict, List, Optional, Tuple
 
 import avito_node_v4_ultimate as node
 
@@ -49,6 +57,10 @@ AWG_ALL_OBFUSCATION_KEYS = AWG_V3_ONLY_KEYS | {
     "h1", "h2", "h3", "h4", "i1", "i2", "i3", "i4", "i5",
 }
 
+
+# =====================================================================
+# ENV & MEMORY HELPERS
+# =====================================================================
 
 def env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
@@ -81,7 +93,19 @@ def parse_proxies_env(raw: str) -> List[str]:
     if not raw or not raw.strip():
         return []
     parts = re.split(r"[\r\n,;]+", raw.strip())
-    return [p.strip() for p in parts if p.strip()]
+    out: List[str] = []
+    seen = set()
+    keep_local_dns = env_bool("KEEP_LOCAL_DNS", False)
+    for p in parts:
+        s = p.strip()
+        if not s:
+            continue
+        if not keep_local_dns and s.lower().startswith("socks5://"):
+            s = "socks5h://" + s[len("socks5://"):]
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
 
 
 def trim_linux_memory() -> None:
@@ -94,36 +118,101 @@ def trim_linux_memory() -> None:
             pass
 
 
-def read_raw_awg_conf() -> str:
-    """Читает конфиг из AWG_CONF_B64, AWG_CONF или локального файла awg.conf."""
-    b64_val = os.getenv("AWG_CONF_B64", "").strip()
-    if b64_val:
-        try:
-            return base64.b64decode(b64_val).decode("utf-8", errors="replace").strip()
-        except Exception as exc:
-            logger.error(f"❌ [AWG] Не удалось декодировать AWG_CONF_B64: {exc}")
+# =====================================================================
+# MULTI-AWG CONFIG PARSER & PROCESS POOL MANAGER
+# =====================================================================
 
-    raw = os.getenv("AWG_CONF", "").strip()
-    if raw:
-        # Если в Railway вставили в одну строку с литералами \n
-        if "\n" not in raw and "\\n" in raw:
-            raw = raw.replace("\\n", "\n")
-        return raw.strip()
+def _natural_sort_key(text: str) -> Tuple[str, int, str]:
+    m = re.search(r"(\d+)$", text)
+    if m:
+        return (text[: m.start()], int(m.group(1)), text)
+    return (text, 0, text)
 
-    for path in ("awg.conf", "/app/awg.conf"):
-        if os.path.isfile(path):
+
+def _split_multi_conf_text(raw: str) -> List[str]:
+    """Разрезает текст на отдельные .conf, если их вставили подряд в одну переменную."""
+    if not raw or not raw.strip():
+        return []
+    text = raw.strip()
+    if "\n" not in text and "\\n" in text:
+        text = text.replace("\\n", "\n")
+
+    # Сначала режем по разделителям --- или ===, затем по заголовкам [Interface]
+    chunks: List[str] = []
+    for block in re.split(r"(?m)^\s*[-=]{3,}\s*$", text):
+        block = block.strip()
+        if not block:
+            continue
+        sub_blocks = re.split(r"(?im)(?=^\s*\[Interface\]\s*$)", block)
+        for sb in sub_blocks:
+            sb = sb.strip()
+            if "[interface]" in sb.lower() and "[peer]" in sb.lower():
+                chunks.append(sb)
+    return chunks
+
+
+def read_all_awg_confs(max_tunnels: int = 8) -> List[Tuple[str, str]]:
+    """
+    Собирает все AWG/WG конфиги из:
+      - AWG_CONF, AWG_CONF_1, AWG_CONF_2, ...
+      - AWG_CONF_B64, AWG_CONF_B64_1, AWG_CONF_B64_2, ...
+      - локальных файлов awg.conf, awg_1.conf, awg_2.conf ...
+    Возвращает [(source_name, conf_text), ...] без дубликатов.
+    """
+    collected: List[Tuple[str, str]] = []
+    seen_hashes = set()
+
+    def _add_chunks(src_label: str, raw_text: str) -> None:
+        parts = _split_multi_conf_text(raw_text)
+        for idx, conf_txt in enumerate(parts, 1):
+            digest = hashlib.sha256(conf_txt.encode("utf-8")).hexdigest()
+            if digest in seen_hashes:
+                continue
+            seen_hashes.add(digest)
+            lbl = src_label if len(parts) == 1 else f"{src_label}#{idx}"
+            collected.append((lbl, conf_txt))
+
+    # 1. Все переменные окружения AWG_CONF*
+    env_keys = sorted(
+        [k for k in os.environ.keys() if k == "AWG_CONF" or k.startswith("AWG_CONF_")],
+        key=_natural_sort_key,
+    )
+    for k in env_keys:
+        val = (os.getenv(k) or "").strip()
+        if not val:
+            continue
+        if k == "AWG_CONF_B64" or k.startswith("AWG_CONF_B64_"):
             try:
-                with open(path, "r", encoding="utf-8") as fh:
-                    content = fh.read().strip()
-                if content:
-                    return content
-            except OSError:
-                pass
-    return ""
+                decoded = base64.b64decode(val).decode("utf-8", errors="replace").strip()
+                _add_chunks(k, decoded)
+            except Exception as exc:
+                logger.error(f"❌ [AWG] Не удалось декодировать {k}: {exc}")
+        else:
+            _add_chunks(k, val)
+
+    # 2. Локальные файлы awg*.conf (опционально)
+    for folder in (".", "/app"):
+        if not os.path.isdir(folder):
+            continue
+        for fname in sorted(os.listdir(folder), key=_natural_sort_key):
+            if re.match(r"^awg(_\d+)?\.conf$", fname, re.IGNORECASE):
+                fpath = os.path.join(folder, fname)
+                try:
+                    with open(fpath, "r", encoding="utf-8") as fh:
+                        _add_chunks(fname, fh.read())
+                except OSError:
+                    pass
+
+    if len(collected) > max_tunnels:
+        logger.warning(
+            f"⚠️ [AWG] Найдено {len(collected)} конфигов, но AWG_MAX_TUNNELS={max_tunnels} "
+            f"(ограничение для экономии RAM). Запустим первые {max_tunnels}."
+        )
+        collected = collected[:max_tunnels]
+    return collected
 
 
 def _fix_cidr_addresses(value: str) -> str:
-    """Добавляет /32 к IPv4 и /128 к IPv6, если в Address указаны голые IP (требование wireproxy)."""
     out: List[str] = []
     for part in value.split(","):
         ip = part.strip()
@@ -136,12 +225,6 @@ def _fix_cidr_addresses(value: str) -> str:
 
 
 def normalize_awg_conf(raw_conf: str, socks_port: int, mode: str = "full") -> str:
-    """
-    Нормализует .conf для bropines/awg-wireproxy:
-      - mode="full": сохраняет все параметры AmneziaWG 1.0–3.1;
-      - mode="compat_awg2": убирает только параметры AWG 3.x (RandomTrailers и т.п.);
-      - mode="plain_wg": оставляет чистый WireGuard (идеально для WARP вне РФ без ТСПУ).
-    """
     out_lines: List[str] = []
     current_section = ""
     skip_section = False
@@ -155,7 +238,6 @@ def normalize_awg_conf(raw_conf: str, socks_port: int, mode: str = "full") -> st
         if line.startswith("[") and line.endswith("]"):
             sec = line.strip("[]").strip()
             sec_low = sec.lower()
-            # Удаляем возможный старый [Socks5], чтобы добавить наш чистый BindAddress
             if sec_low == "socks5":
                 skip_section = True
                 current_section = sec_low
@@ -182,7 +264,6 @@ def normalize_awg_conf(raw_conf: str, socks_port: int, mode: str = "full") -> st
             if key_low == "address":
                 val_clean = _fix_cidr_addresses(val_clean)
             elif key_low == "dns":
-                # Оставляем первый IPv4 DNS (например 1.1.1.1), чтобы wireproxy не спотыкался о 4 адреса
                 dns_parts = [d.strip() for d in val_clean.split(",") if d.strip()]
                 ipv4_dns = [d for d in dns_parts if ":" not in d]
                 val_clean = ipv4_dns[0] if ipv4_dns else (dns_parts[0] if dns_parts else "1.1.1.1")
@@ -209,15 +290,28 @@ def normalize_awg_conf(raw_conf: str, socks_port: int, mode: str = "full") -> st
     return "\n".join(out_lines)
 
 
-class AWGProxyManager:
-    """Запускает локальный userspace awg-wireproxy и проверяет реальный внешний IP туннеля."""
+class AWGProxyInstance:
+    """Один локальный userspace-туннель wireproxy на своём порту."""
 
-    def __init__(self, raw_conf: str, socks_port: int = 25344) -> None:
+    def __init__(self, idx: int, source_name: str, raw_conf: str, socks_port: int) -> None:
+        self.idx = idx
+        self.source_name = source_name
         self.raw_conf = raw_conf
         self.socks_port = int(socks_port)
-        self.conf_path = "/tmp/awg_wireproxy.conf"
-        self._proc: Optional[asyncio.subprocess.Process] = None
+        self.conf_path = f"/tmp/awg_wireproxy_{idx}.conf"
         self.proxy_url = f"socks5h://127.0.0.1:{self.socks_port}"
+        self.active_mode: Optional[str] = None
+        self.country_code: str = "?"
+        self.external_ip: str = ""
+        self._proc: Optional[asyncio.subprocess.Process] = None
+
+    @property
+    def label(self) -> str:
+        cc = self.country_code if self.country_code and self.country_code != "?" else ""
+        return f"awg#{self.idx}({cc})" if cc else f"awg#{self.idx}"
+
+    def is_process_alive(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
 
     async def _wait_socks_port(self, timeout_sec: float = 6.0) -> Tuple[bool, str]:
         deadline = time.monotonic() + timeout_sec
@@ -229,7 +323,7 @@ class AWGProxyManager:
                         err_txt = (await self._proc.stderr.read()).decode("utf-8", errors="replace").strip()
                     except Exception:
                         pass
-                return False, err_txt or f"wireproxy exited with code {self._proc.returncode}"
+                return False, err_txt or f"exit={self._proc.returncode}"
             try:
                 _, writer = await asyncio.wait_for(
                     asyncio.open_connection("127.0.0.1", self.socks_port), timeout=0.5
@@ -239,17 +333,14 @@ class AWGProxyManager:
                 return True, ""
             except Exception:
                 await asyncio.sleep(0.25)
-        return False, f"SOCKS5 порт 127.0.0.1:{self.socks_port} не открылся за {timeout_sec}с"
+        return False, f"порт 127.0.0.1:{self.socks_port} не открылся за {timeout_sec}с"
 
-    async def _verify_tunnel_ip(self) -> Tuple[bool, str]:
-        """Проверяет реальный выход в интернет через туннель с помощью curl_cffi (socks5h)."""
+    async def _verify_tunnel_ip(self) -> Tuple[bool, str, str, str]:
+        """Возвращает (ok, ip, country_code, summary)."""
         if not node.HAS_CURL_CFFI or node.CurlAsyncSession is None:
-            return True, "проверка IP пропущена (нет curl_cffi)"
+            return True, "", "?", "без проверки IP (нет curl_cffi)"
         proxies = {"http": self.proxy_url, "https": self.proxy_url}
-        check_urls = (
-            "https://ipwho.is/",
-            "https://api.ipify.org?format=json",
-        )
+        check_urls = ("https://ipwho.is/", "https://api.ipify.org?format=json")
         try:
             async with node.CurlAsyncSession(impersonate="chrome", proxies=proxies) as sess:
                 for url in check_urls:
@@ -257,39 +348,31 @@ class AWGProxyManager:
                         resp = await sess.get(url, timeout=10)
                         if resp.status_code == 200 and resp.text:
                             data = json.loads(resp.text)
-                            ip = data.get("ip") or ""
+                            ip = str(data.get("ip") or "")
                             if ip:
-                                country = data.get("country_code") or data.get("country") or "?"
-                                isp = (data.get("connection") or {}).get("isp") or data.get("org") or ""
-                                info = f"{ip} ({country}" + (f", {isp})" if isp else ")")
-                                return True, info
+                                cc = str(data.get("country_code") or "?")
+                                isp = str((data.get("connection") or {}).get("isp") or data.get("org") or "")
+                                info = f"{ip} ({cc}" + (f", {isp})" if isp else ")")
+                                return True, ip, cc, info
                     except Exception:
                         continue
         except Exception as exc:
-            return False, str(exc)
-        return False, "нет ответа через туннель (handshake не прошёл или блокировка UDP)"
+            return False, "", "?", str(exc)
+        return False, "", "?", "нет ответа через туннель (handshake не прошёл)"
 
-    async def start(self) -> Optional[str]:
+    async def start(self) -> bool:
         bin_path = shutil.which("wireproxy") or "/usr/local/bin/wireproxy"
         if not os.path.isfile(bin_path):
-            logger.error("❌ [AWG] Бинарник wireproxy не найден! Обновите Dockerfile.")
-            return None
+            logger.error("❌ [AWG] Бинарник wireproxy не найден! Проверьте Dockerfile.")
+            return False
 
         is_warp = (WARP_PUBLIC_KEY in self.raw_conf) or ("172.16.0.2" in self.raw_conf)
-        if is_warp:
-            logger.warning(
-                "⚠️ [AWG] Обнаружен конфиг Cloudflare WARP! На Railway WARP выдаст зарубежный IP "
-                "(ближайший к дата-центру Railway), а не РФ — Авито может всё равно вернуть 439/403."
-            )
-
         forced_mode = os.getenv("AWG_MODE", "auto").strip().lower()
         if forced_mode in ("full", "compat_awg2", "plain_wg"):
             modes = [forced_mode]
         elif is_warp:
-            # Для Cloudflare WARP вне РФ чистый WG надёжнее всего (сервер WARP не ждёт RandomTrailers=on)
             modes = ["plain_wg", "compat_awg2", "full"]
         else:
-            # Для настоящих серверов AmneziaWG сначала пробуем полный AWG 3.1, затем мягкий fallback
             modes = ["full", "compat_awg2", "plain_wg"]
 
         for mode in modes:
@@ -298,7 +381,6 @@ class AWGProxyManager:
             with open(self.conf_path, "w", encoding="utf-8") as fh:
                 fh.write(conf_text)
 
-            logger.info(f"🛡️ [AWG] Запуск wireproxy (режим={mode}, порт={self.socks_port})...")
             self._proc = await asyncio.create_subprocess_exec(
                 bin_path, "-c", self.conf_path,
                 stdout=asyncio.subprocess.PIPE,
@@ -307,21 +389,41 @@ class AWGProxyManager:
 
             port_ok, port_err = await self._wait_socks_port(timeout_sec=6.0)
             if not port_ok:
-                logger.warning(f"⚠️ [AWG] Режим {mode} не запустился: {port_err[:220]}")
+                logger.warning(f"⚠️ [AWG #{self.idx}/{self.source_name}] mode={mode} сбой старта: {port_err[:180]}")
                 continue
 
-            # Небольшая пауза на первый UDP handshake
-            await asyncio.sleep(0.8)
-            net_ok, net_info = await self._verify_tunnel_ip()
+            await asyncio.sleep(0.6)
+            net_ok, ip, cc, summary = await self._verify_tunnel_ip()
             if net_ok:
-                logger.info(f"🌍 [AWG] Туннель ПОДНЯТ ({mode})! Внешний IP: {net_info}")
-                return self.proxy_url
+                self.active_mode = mode
+                self.external_ip = ip
+                self.country_code = cc
+                logger.info(
+                    f"🌍 [AWG #{self.idx}/{self.source_name}] ПОДНЯТ ({mode}, порт {self.socks_port}) -> {summary}"
+                )
+                return True
 
-            logger.warning(f"⚠️ [AWG] Режим {mode}: порт открыт, но трафик не пошёл ({net_info}). Пробуем следующий...")
+            logger.warning(f"⚠️ [AWG #{self.idx}/{self.source_name}] mode={mode}: {summary}")
 
         await self.stop()
-        logger.error("❌ [AWG] Не удалось поднять рабочий туннель ни в одном режиме. Работаем без AWG.")
-        return None
+        logger.error(f"❌ [AWG #{self.idx}/{self.source_name}] Не удалось поднять туннель.")
+        return False
+
+    async def restart_fast(self) -> bool:
+        """Быстрый перезапуск упавшего wireproxy в уже проверенном режиме."""
+        bin_path = shutil.which("wireproxy") or "/usr/local/bin/wireproxy"
+        if not os.path.isfile(bin_path) or not os.path.isfile(self.conf_path):
+            return await self.start()
+        await self.stop()
+        self._proc = await asyncio.create_subprocess_exec(
+            bin_path, "-c", self.conf_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        ok, _ = await self._wait_socks_port(timeout_sec=5.0)
+        if ok:
+            logger.info(f"♻️ [AWG #{self.idx}] Процесс wireproxy автоматически перезапущен на порту {self.socks_port}.")
+        return ok
 
     async def stop(self) -> None:
         if self._proc is not None:
@@ -329,7 +431,7 @@ class AWGProxyManager:
                 if self._proc.returncode is None:
                     self._proc.terminate()
                     try:
-                        await asyncio.wait_for(self._proc.wait(), timeout=3.0)
+                        await asyncio.wait_for(self._proc.wait(), timeout=2.5)
                     except asyncio.TimeoutError:
                         self._proc.kill()
                         await self._proc.wait()
@@ -338,7 +440,301 @@ class AWGProxyManager:
             self._proc = None
 
 
-def build_config_from_env(awg_proxy_url: Optional[str] = None) -> node.NodeConfig:
+class MultiAWGManager:
+    """Управляет пулом всех AWG-туннелей и следит за их живучестью."""
+
+    def __init__(self, base_port: int = 25344, max_tunnels: int = 8) -> None:
+        self.base_port = int(base_port)
+        self.max_tunnels = max(1, int(max_tunnels))
+        self.instances: List[AWGProxyInstance] = []
+
+    async def start_all(self) -> List[Tuple[str, str]]:
+        """Запускает все найденные AWG-конфиги. Возвращает [(label, socks5h_url), ...]."""
+        raw_confs = read_all_awg_confs(max_tunnels=self.max_tunnels)
+        if not raw_confs:
+            return []
+
+        logger.info(f"🛡️ [Multi-AWG] Найдено конфигов: {len(raw_confs)}. Поднимаем туннели...")
+        ready: List[Tuple[str, str]] = []
+        for i, (src_name, conf_txt) in enumerate(raw_confs, 1):
+            inst = AWGProxyInstance(
+                idx=i,
+                source_name=src_name,
+                raw_conf=conf_txt,
+                socks_port=self.base_port + (i - 1),
+            )
+            if await inst.start():
+                self.instances.append(inst)
+                ready.append((inst.label, inst.proxy_url))
+
+        logger.info(f"✅ [Multi-AWG] Активных туннелей: {len(ready)} из {len(raw_confs)}.")
+        return ready
+
+    async def watchdog_loop(self, stop_event: asyncio.Event) -> None:
+        """Раз в 30 сек проверяет процессы wireproxy и перезапускает упавшие."""
+        try:
+            while not stop_event.is_set():
+                await asyncio.sleep(30)
+                for inst in list(self.instances):
+                    if not inst.is_process_alive():
+                        logger.warning(f"⚠️ [Multi-AWG] Туннель {inst.label} упал — перезапускаем...")
+                        await inst.restart_fast()
+        except asyncio.CancelledError:
+            pass
+
+    async def stop_all(self) -> None:
+        for inst in self.instances:
+            await inst.stop()
+        self.instances.clear()
+
+
+# =====================================================================
+# FAST PRE-CHECK FOR EXTERNAL SOCKS5/HTTP PROXIES
+# =====================================================================
+
+async def check_proxy_tcp_alive(raw_proxy: str, timeout: float = 3.5) -> bool:
+    norm, _ = node.normalize_proxy(raw_proxy)
+    if not norm:
+        return False
+    parsed = urllib.parse.urlsplit(norm)
+    host = parsed.hostname
+    scheme = (parsed.scheme or "http").lower()
+    port = parsed.port or (1080 if "socks" in scheme else 8080)
+    if not host:
+        return False
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+        writer.close()
+        await writer.wait_closed()
+        return True
+    except Exception:
+        return False
+
+
+async def classify_external_proxies(raw_proxies: List[str]) -> Tuple[List[str], List[str]]:
+    """За ~3.5 секунды параллельно делит внешние прокси на (живые_TCP, мёртвые_TCP)."""
+    if not raw_proxies:
+        return [], []
+    if env_bool("SKIP_PROXY_PRECHECK", False):
+        return raw_proxies, []
+
+    logger.info(f"🔎 [ProxyCheck] Быстрая TCP-проверка {len(raw_proxies)} внешних прокси (3.5с)...")
+    checks = await asyncio.gather(*(check_proxy_tcp_alive(p, timeout=3.5) for p in raw_proxies))
+    alive = [p for p, ok in zip(raw_proxies, checks) if ok]
+    dead = [p for p, ok in zip(raw_proxies, checks) if not ok]
+    logger.info(f"📊 [ProxyCheck] Живых по TCP: {len(alive)} | Не отвечают (в резерв на кулдаун): {len(dead)}")
+    return alive, dead
+
+
+# =====================================================================
+# SMART ALTERNATING FETCHER (AWG <-> SOCKS5 + INSTANT FAILOVER)
+# =====================================================================
+
+@dataclass
+class ProxySlot:
+    label: str
+    pool_type: str        # "awg" | "socks"
+    proxy_url: str
+    fetcher: node.BaseFetcher
+    cooldown_until: float = 0.0
+    fail_count: int = 0
+    ok_count: int = 0
+
+
+class SmartAlternatingFetcher(node.BaseFetcher):
+    """
+    Умный мульти-пул прокси с чередованием AWG <-> SOCKS5 и мгновенным Failover:
+      1. Чередует пулы на каждом запросе: awg#1 -> socks#1 -> awg#2 -> socks#2...
+      2. Если SOCKS5 отвалился (таймаут/блок) — в ЭТУ ЖЕ секунду повторяет запрос через AWG!
+      3. Если лёг/заблочился AWG — в ЭТУ ЖЕ секунду повторяет запрос через SOCKS5 (или другой AWG)!
+      4. Каждый слот хранит свои отдельные cookies и свой TLS-профиль.
+    """
+    engine_name = "alternating_pool"
+
+    def __init__(
+        self,
+        config: node.NodeConfig,
+        worker_id: int,
+        awg_entries: List[Tuple[str, str]],
+        socks_alive: List[str],
+        socks_dead: List[str],
+        socks_timeout: int = 12,
+        alternate_every_request: bool = True,
+        max_failover_tries: int = 3,
+        first_pool: str = "awg",
+    ) -> None:
+        self.config = config
+        self.worker_id = worker_id
+        self.alternate_every_request = alternate_every_request
+        self.max_failover_tries = max(1, int(max_failover_tries))
+        self.awg_slots: List[ProxySlot] = []
+        self.socks_slots: List[ProxySlot] = []
+        self._awg_idx = 0
+        self._socks_idx = 0
+        self._preferred_pool = "socks" if first_pool == "socks" else "awg"
+
+        slot_uid = worker_id * 100
+        # 1. Создаём слоты AWG
+        for label, purl in awg_entries:
+            slot_uid += 1
+            f = node.create_specific_fetcher(config.engine, config, worker_id=slot_uid, proxy=purl)
+            self.awg_slots.append(ProxySlot(label=label, pool_type="awg", proxy_url=purl, fetcher=f))
+
+        # 2. Создаём слоты внешних SOCKS5/HTTP (с ускоренным таймаутом socks_timeout!)
+        socks_cfg = replace(config, request_timeout=max(6, int(socks_timeout)))
+        s_num = 0
+        for purl in socks_alive:
+            s_num += 1
+            slot_uid += 1
+            f = node.create_specific_fetcher(socks_cfg.engine, socks_cfg, worker_id=slot_uid, proxy=purl)
+            self.socks_slots.append(ProxySlot(label=f"socks#{s_num}", pool_type="socks", proxy_url=purl, fetcher=f))
+
+        # Мёртвые по стартовому TCP-чеку не выкидываем навсегда, а сажаем на кулдаун 5 мин
+        dead_until = time.monotonic() + 300.0
+        for purl in socks_dead:
+            s_num += 1
+            slot_uid += 1
+            f = node.create_specific_fetcher(socks_cfg.engine, socks_cfg, worker_id=slot_uid, proxy=purl)
+            self.socks_slots.append(
+                ProxySlot(
+                    label=f"socks#{s_num}",
+                    pool_type="socks",
+                    proxy_url=purl,
+                    fetcher=f,
+                    cooldown_until=dead_until,
+                    fail_count=1,
+                )
+            )
+
+        logger.info(
+            f"🔀 [Поток #{worker_id}][AlternatingPool] Готов: AWG={len(self.awg_slots)}, "
+            f"SOCKS5={len(self.socks_slots)} (живых={len(socks_alive)}), "
+            f"чередование={'ВКЛ' if alternate_every_request else 'ВЫКЛ'}, "
+            f"failover={self.max_failover_tries} попыт."
+        )
+
+    def _next_ready_from_pool(self, pool_type: str, exclude: set, now: float) -> Optional[ProxySlot]:
+        slots = self.awg_slots if pool_type == "awg" else self.socks_slots
+        if not slots:
+            return None
+        start_idx = self._awg_idx if pool_type == "awg" else self._socks_idx
+        n = len(slots)
+        for offset in range(n):
+            idx = (start_idx + offset) % n
+            slot = slots[idx]
+            if slot.label in exclude:
+                continue
+            if slot.cooldown_until <= now:
+                if pool_type == "awg":
+                    self._awg_idx = (idx + 1) % n
+                else:
+                    self._socks_idx = (idx + 1) % n
+                return slot
+        return None
+
+    def _build_candidate_order(self) -> List[ProxySlot]:
+        """Строит чередующуюся очередь слотов для текущего запроса: Pool1 -> Pool2 -> Pool1 -> ..."""
+        now = time.monotonic()
+        total = len(self.awg_slots) + len(self.socks_slots)
+        if total == 0:
+            return []
+
+        max_n = min(total, self.max_failover_tries)
+        chosen: List[ProxySlot] = []
+        chosen_labels = set()
+
+        pool_order = ["awg", "socks"] if self._preferred_pool == "awg" else ["socks", "awg"]
+        turn = 0
+        # 1. Сначала берём готовые (не на кулдауне) слоты, чередуя AWG и SOCKS5!
+        while len(chosen) < max_n:
+            p1 = pool_order[turn % 2]
+            p2 = pool_order[(turn + 1) % 2]
+            slot = self._next_ready_from_pool(p1, chosen_labels, now) or self._next_ready_from_pool(p2, chosen_labels, now)
+            if slot is None:
+                break
+            chosen.append(slot)
+            chosen_labels.add(slot.label)
+            turn += 1
+
+        # 2. Если ВСЕ слоты сейчас на кулдауне — берём те, чей кулдаун истекает раньше всех (AWG в приоритете при равенстве)
+        if not chosen:
+            all_slots = self.awg_slots + self.socks_slots
+            all_slots_sorted = sorted(all_slots, key=lambda s: (s.cooldown_until, 0 if s.pool_type == "awg" else 1))
+            chosen = all_slots_sorted[:max_n]
+
+        return chosen
+
+    def _flip_preferred_pool(self, last_pool: str) -> None:
+        if not self.alternate_every_request:
+            return
+        if self.awg_slots and self.socks_slots:
+            self._preferred_pool = "socks" if last_pool == "awg" else "awg"
+
+    async def fetch(self, url: str, is_fast: bool = False, api_url: Optional[str] = None) -> node.FetchResult:
+        candidates = self._build_candidate_order()
+        if not candidates:
+            return node.FetchResult(
+                html="", status_code=500, final_url=url, engine=self.engine_name, elapsed_ms=0,
+                error="Нет ни одного доступного AWG или SOCKS5 слота",
+            )
+
+        last_res: Optional[node.FetchResult] = None
+        for attempt_idx, slot in enumerate(candidates, 1):
+            res = await slot.fetcher.fetch(url, is_fast=is_fast, api_url=api_url)
+            res.engine = f"{res.engine}@{slot.label}"
+            state, is_blocked, reason = node.classify_avito_response(
+                res.html, res.status_code, res.final_url, requested_url=url
+            )
+            last_res = res
+
+            if not is_blocked:
+                slot.fail_count = 0
+                slot.cooldown_until = 0.0
+                slot.ok_count += 1
+                self._flip_preferred_pool(slot.pool_type)
+                return res
+
+            # Слот дал сбой -> ставим на умный кулдаун и сбрасываем сессию/TLS!
+            slot.fail_count += 1
+            if res.status_code == 500 or res.error:
+                cd = min(600, 120 * slot.fail_count) if slot.pool_type == "socks" else min(300, 60 * slot.fail_count)
+            elif state in ("ip_block", "captcha_429"):
+                cd = min(600, 120 * slot.fail_count)
+            else:  # pow_439 / прочее
+                cd = min(240, 45 * slot.fail_count)
+
+            slot.cooldown_until = time.monotonic() + cd
+            await slot.fetcher.reset_session(hard=(slot.fail_count >= 2))
+
+            if attempt_idx < len(candidates):
+                nxt = candidates[attempt_idx]
+                logger.warning(
+                    f"⚡ [Поток #{self.worker_id}][Failover {attempt_idx}/{len(candidates)}] "
+                    f"{slot.label} -> HTTP {res.status_code} ({state}, кулдаун {cd}с). "
+                    f"Сразу переключаемся на {nxt.label}!"
+                )
+                await asyncio.sleep(0.4)
+
+        assert last_res is not None
+        # Даже после полного сбоя чередуем стартовый пул для следующего цикла
+        self._flip_preferred_pool(candidates[-1].pool_type)
+        return last_res
+
+    async def reset_session(self, hard: bool = False) -> None:
+        if hard:
+            for s in self.awg_slots + self.socks_slots:
+                await s.fetcher.reset_session(hard=True)
+
+    async def close(self) -> None:
+        for s in self.awg_slots + self.socks_slots:
+            await s.fetcher.close()
+
+
+# =====================================================================
+# CONFIG, HEALTH SERVER & MAIN RUNNER
+# =====================================================================
+
+def build_config_from_env(pool_display_label: Optional[str] = None) -> node.NodeConfig:
     is_railway = bool(
         os.getenv("RAILWAY_ENVIRONMENT")
         or os.getenv("RAILWAY_PROJECT_ID")
@@ -348,7 +744,6 @@ def build_config_from_env(awg_proxy_url: Optional[str] = None) -> node.NodeConfi
     is_gha = env_bool("GITHUB_ACTIONS", False)
 
     cfg = node.NodeConfig()
-
     cfg.server_url = os.getenv("SERVER_URL", cfg.server_url).strip()
     cfg.api_secret_key = os.getenv("API_SECRET_KEY", cfg.api_secret_key).strip()
     cfg.hf_access_token = os.getenv("HF_ACCESS_TOKEN", cfg.hf_access_token).strip()
@@ -385,7 +780,7 @@ def build_config_from_env(awg_proxy_url: Optional[str] = None) -> node.NodeConfi
     cfg.concurrent_workers = max(1, env_int("CONCURRENT_WORKERS", 1))
     cfg.min_delay = env_float("MIN_DELAY", 10.0 if is_railway else 8.0)
     cfg.max_delay = max(cfg.min_delay, env_float("MAX_DELAY", 16.0 if is_railway else 14.0))
-    cfg.request_timeout = max(10, env_int("REQUEST_TIMEOUT", 30))
+    cfg.request_timeout = max(10, env_int("REQUEST_TIMEOUT", 25))
     cfg.max_ads_limit = max(1, env_int("MAX_ADS_LIMIT", 10))
     cfg.pow_wait_timeout = max(10, env_int("POW_WAIT_TIMEOUT", 25))
 
@@ -393,11 +788,13 @@ def build_config_from_env(awg_proxy_url: Optional[str] = None) -> node.NodeConfi
     cfg.use_mobile_api_fallback = env_bool("USE_MOBILE_API_FALLBACK", True)
     cfg.rotate_curl_profiles = env_bool("ROTATE_CURL_PROFILES", True)
 
-    proxies = parse_proxies_env(os.getenv("PROXIES", "") or os.getenv("PROXY_URL", ""))
-    if awg_proxy_url and awg_proxy_url not in proxies:
-        proxies.insert(0, awg_proxy_url)
-    if proxies:
-        cfg.proxies = proxies
+    # Если активен SmartAlternatingFetcher, держим 1 строку-метку в cfg.proxies,
+    # чтобы NodeRunner не пересоздавал пул и не терял память кулдаунов слотов.
+    if pool_display_label:
+        cfg.proxies = [pool_display_label]
+    else:
+        cfg.proxies = []
+
     cfg.proxy_rotation_url = os.getenv("PROXY_ROTATION_URL", "").strip()
     cfg.use_vpn_rotation = False
 
@@ -411,11 +808,6 @@ def build_config_from_env(awg_proxy_url: Optional[str] = None) -> node.NodeConfi
     if not cfg.server_url or not cfg.api_secret_key:
         raise RuntimeError("Не заданы SERVER_URL или API_SECRET_KEY в Variables!")
 
-    if is_railway and not cfg.proxies:
-        logger.warning(
-            "⚠️ [Railway] Ни PROXIES, ни AWG_CONF не заданы — запросы идут с прямого IP Railway."
-        )
-
     return cfg
 
 
@@ -427,7 +819,6 @@ async def start_health_server(port: int, meta: dict) -> asyncio.AbstractServer:
             raw_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
             req_line = raw_line.decode("utf-8", errors="ignore").strip()
             method = req_line.split(" ", 1)[0].upper() if req_line else "GET"
-
             while True:
                 hdr = await asyncio.wait_for(reader.readline(), timeout=5.0)
                 if not hdr or hdr in (b"\r\n", b"\n"):
@@ -438,6 +829,8 @@ async def start_health_server(port: int, meta: dict) -> asyncio.AbstractServer:
                     "status": "ok",
                     "node_id": meta["node_id"],
                     "engine": meta["engine"],
+                    "awg_tunnels": meta["awg_count"],
+                    "socks_proxies": meta["socks_count"],
                     "uptime_sec": int(time.time() - started_at),
                 },
                 ensure_ascii=False,
@@ -469,27 +862,69 @@ async def start_health_server(port: int, meta: dict) -> asyncio.AbstractServer:
 
 
 async def run_cloud_node(max_runtime: int, http_port: int) -> None:
-    awg_manager: Optional[AWGProxyManager] = None
-    awg_proxy_url: Optional[str] = None
+    # 1. Поднимаем все AWG-туннели
+    awg_manager = MultiAWGManager(
+        base_port=env_int("AWG_SOCKS_PORT", 25344),
+        max_tunnels=env_int("AWG_MAX_TUNNELS", 8),
+    )
+    awg_entries = await awg_manager.start_all()
 
-    raw_awg = read_raw_awg_conf()
-    if raw_awg:
-        socks_port = env_int("AWG_SOCKS_PORT", 25344)
-        awg_manager = AWGProxyManager(raw_awg, socks_port=socks_port)
-        awg_proxy_url = await awg_manager.start()
+    # 2. Загружаем и быстро проверяем обычные SOCKS5/HTTP прокси
+    raw_socks = parse_proxies_env(os.getenv("PROXIES", "") or os.getenv("PROXY_URL", ""))
+    socks_alive, socks_dead = await classify_external_proxies(raw_socks)
 
-    cfg = build_config_from_env(awg_proxy_url=awg_proxy_url)
+    use_smart_pool = bool(awg_entries or socks_alive or socks_dead)
+    pool_label = (
+        f"pool://AWG({len(awg_entries)})+SOCKS({len(socks_alive)}/{len(raw_socks)})"
+        if use_smart_pool
+        else None
+    )
+
+    cfg = build_config_from_env(pool_display_label=pool_label)
+
+    # 3. Подключаем SmartAlternatingFetcher к NodeRunner
+    orig_create_fetcher = node.create_fetcher
+    if use_smart_pool:
+        socks_timeout = env_int("SOCKS_TIMEOUT", 12)
+        alt_every = env_bool("ALTERNATE_EVERY_REQUEST", True)
+        max_tries = env_int("MAX_FAILOVER_TRIES", 3)
+        first_pool = os.getenv("FIRST_POOL", "awg").strip().lower()
+
+        def _pool_fetcher_factory(c: node.NodeConfig, worker_id: int = 0, proxy: Optional[str] = None):
+            return SmartAlternatingFetcher(
+                config=c,
+                worker_id=worker_id,
+                awg_entries=awg_entries,
+                socks_alive=socks_alive,
+                socks_dead=socks_dead,
+                socks_timeout=socks_timeout,
+                alternate_every_request=alt_every,
+                max_failover_tries=max_tries,
+                first_pool=first_pool,
+            )
+
+        node.create_fetcher = _pool_fetcher_factory  # type: ignore[assignment]
+    else:
+        logger.warning("⚠️ Ни AWG_CONF*, ни PROXIES не активны — работаем напрямую с IP контейнера.")
+
     statuses = node.get_installed_engines_status(cfg)
     avail = ", ".join(f"{k}={'OK' if ok else 'NO'}" for k, (ok, _) in statuses.items())
     logger.info(
         f"🚀 Старт облачной ноды | ID={cfg.node_id} | Движок={cfg.engine} | "
-        f"Прокси={len(cfg.proxies)} | Задержка={cfg.min_delay}-{cfg.max_delay}с | Движки: {avail}"
+        f"AWG={len(awg_entries)} | SOCKS5={len(socks_alive)}/{len(raw_socks)} | "
+        f"Задержка={cfg.min_delay}-{cfg.max_delay}с | Движки: {avail}"
     )
 
     health_server = None
     if http_port > 0:
         health_server = await start_health_server(
-            http_port, {"node_id": cfg.node_id, "engine": cfg.engine}
+            http_port,
+            {
+                "node_id": cfg.node_id,
+                "engine": cfg.engine,
+                "awg_count": len(awg_entries),
+                "socks_count": len(socks_alive),
+            },
         )
 
     runner = node.NodeRunner(cfg)
@@ -522,27 +957,30 @@ async def run_cloud_node(max_runtime: int, http_port: int) -> None:
             pass
 
     hygiene_task = asyncio.create_task(_memory_hygiene_loop())
+    awg_watch_task = asyncio.create_task(awg_manager.watchdog_loop(runner.stop_event)) if awg_entries else None
     watchdog_task = asyncio.create_task(_runtime_watchdog()) if max_runtime > 0 else None
     runner_task = asyncio.create_task(runner.run())
 
     try:
         await runner_task
     finally:
+        node.create_fetcher = orig_create_fetcher  # type: ignore[assignment]
         hygiene_task.cancel()
+        if awg_watch_task and not awg_watch_task.done():
+            awg_watch_task.cancel()
         if watchdog_task and not watchdog_task.done():
             watchdog_task.cancel()
         if health_server is not None:
             health_server.close()
             await health_server.wait_closed()
-        if awg_manager is not None:
-            await awg_manager.stop()
+        await awg_manager.stop_all()
         if hasattr(node, "_atexit_cleanup_all_profiles"):
             node._atexit_cleanup_all_profiles()
         logger.info("✅ Облачная нода корректно завершила работу.")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Cloud runner for Avito Node v4.5 + AWG")
+    parser = argparse.ArgumentParser(description="Cloud runner v2 (Multi-AWG + SOCKS5 alternating pool)")
     parser.add_argument(
         "--max-runtime",
         type=int,
@@ -553,7 +991,7 @@ def main() -> None:
         "--http-port",
         type=int,
         default=env_int("PORT", 0),
-        help="Порт HTTP /health (на Railway/Render подставляется из $PORT автоматически)",
+        help="Порт HTTP /health (на Railway подставляется из $PORT автоматически)",
     )
     args = parser.parse_args()
     asyncio.run(run_cloud_node(max_runtime=args.max_runtime, http_port=args.http_port))
